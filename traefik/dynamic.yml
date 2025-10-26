@@ -1,0 +1,52 @@
+http:
+  # Routers configuration
+  routers:
+    traefik:
+      rule: "Host(`traefik.${DOMAIN_NAME}`)"
+      service: api@internal
+      entryPoints:
+        - "websecure"
+      middlewares:
+        - "traefik-auth"
+      tls:
+        certResolver: letsencrypt
+
+  # Middlewares configuration
+  middlewares:
+    # Security headers for all services
+    secure-headers:
+      headers:
+        frameDeny: true
+        contentTypeNosniff: true
+        referrerPolicy: "no-referrer"
+        browserXssFilter: true
+
+    # Redirect HTTP to HTTPS
+    redirect-to-https:
+      redirectScheme:
+        scheme: https
+        permanent: true
+
+    # Enhanced security headers
+    security-headers:
+      headers:
+        frameDeny: true
+        sslRedirect: true
+        browserXssFilter: true
+        contentTypeNosniff: true
+        stsIncludeSubdomains: true
+        stsPreload: true
+        stsSeconds: 31536000
+        customFrameOptionsValue: SAMEORIGIN
+
+    # Rate limiting (production)
+    rate-limit:
+      rateLimit:
+        burst: 100
+        period: 1m
+
+    # Basic Auth for Traefik dashboard
+    traefik-auth:
+      basicAuth:
+        users:
+          - "admin:$$apr1$$9Cv/OMGj$$ZomWQzuQbL.3TRCS81AI1."

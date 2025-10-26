@@ -1,0 +1,327 @@
+# Production Docker Compose Stack
+# Services: Traefik, Zabbix, n8n, Odoo with PostgreSQL backends
+
+x-common: &common
+  restart: unless-stopped
+  security_opt:
+    - no-new-privileges:true
+
+x-postgres-common: &postgres-common
+  <<: *common
+  image: postgres:17-alpine
+  networks:
+    - backend
+  healthcheck:
+    interval: 10s
+    timeout: 5s
+    retries: 10
+  command: >
+    postgres
+    -c config_file=/etc/postgresql/postgresql.conf
+  configs:
+    - source: postgres_config
+      target: /etc/postgresql/postgresql.conf
+
+x-traefik-labels: &traefik-labels
+  traefik.enable: "true"
+  traefik.docker.network: proxy
+
+x-web-service: &web-service
+  <<: *common
+  networks:
+    - backend
+    - proxy
+  labels:
+    <<: *traefik-labels
+
+services:
+  # ============================================================================
+  # INFRASTRUCTURE
+  # ============================================================================
+  traefik:
+    <<: *common
+    image: traefik:3.5
+    container_name: traefik
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - traefik_acme:/letsencrypt
+      - ./traefik/traefik.yml:/etc/traefik/traefik.yml:ro
+      - ./traefik/dynamic.yml:/etc/traefik/dynamic.yml:ro
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      TZ: ${TZ}
+      DOMAIN_NAME: ${DOMAIN}
+    networks:
+      - proxy
+      - backend
+    healthcheck:
+      test: ["CMD", "wget", "--spider", "-q", "http://127.0.0.1:80/"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    labels:
+      <<: *traefik-labels
+      traefik.http.routers.api.rule: Host(`traefik.${DOMAIN}`)
+      traefik.http.routers.api.entrypoints: websecure
+      traefik.http.routers.api.tls: "true"
+      traefik.http.routers.api.service: api@internal
+      traefik.http.routers.api.middlewares: traefik-auth@file
+
+  # ============================================================================
+  # ZABBIX STACK
+  # ============================================================================
+  zabbix-db:
+    <<: *postgres-common
+    container_name: zabbix-db
+    environment:
+      TZ: ${TZ}
+      POSTGRES_DB: ${ZBX_DB_NAME}
+      POSTGRES_USER: ${ZBX_DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_zbx_password
+    secrets:
+      - postgres_zbx_password
+    volumes:
+      - zabbix_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ZBX_DB_USER} -d ${ZBX_DB_NAME} -h localhost || exit 1"]
+
+  zabbix-server:
+    <<: *common
+    image: zabbix/zabbix-server-pgsql:alpine-latest
+    container_name: zabbix-server
+    depends_on:
+      zabbix-db:
+        condition: service_healthy
+    environment:
+      DB_SERVER_HOST: zabbix-db
+      POSTGRES_USER: ${ZBX_DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_zbx_password
+      POSTGRES_DB: ${ZBX_DB_NAME}
+      ZBX_ALLOW_ROOT: "no"
+      TZ: ${TZ}
+    secrets:
+      - postgres_zbx_password
+    volumes:
+      - zabbix_server_data:/var/lib/zabbix
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "zabbix_server -V >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    labels:
+      traefik.enable: "false"
+
+  zabbix-web:
+    <<: *web-service
+    image: zabbix/zabbix-web-nginx-pgsql:alpine-latest
+    container_name: zabbix-web
+    depends_on:
+      zabbix-server:
+        condition: service_healthy
+      zabbix-db:
+        condition: service_healthy
+    environment:
+      DB_SERVER_HOST: zabbix-db
+      POSTGRES_USER: ${ZBX_DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_zbx_password
+      POSTGRES_DB: ${ZBX_DB_NAME}
+      ZBX_SERVER_HOST: zabbix-server
+      PHP_TZ: ${TZ}
+      TZ: ${TZ}
+    secrets:
+      - postgres_zbx_password
+    volumes:
+      - zabbix_web_data:/var/lib/zabbix
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O - http://localhost:8080/ | grep -i Zabbix || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    labels:
+      <<: *traefik-labels
+      traefik.http.routers.zabbix.rule: Host(`${ZABBIX_HOST}`)
+      traefik.http.routers.zabbix.entrypoints: websecure
+      traefik.http.routers.zabbix.tls: "true"
+      traefik.http.services.zabbix.loadbalancer.server.port: "8080"
+
+  zabbix-agent:
+    <<: *common
+    image: zabbix/zabbix-agent:alpine-latest
+    container_name: zabbix-agent
+    depends_on:
+      zabbix-server:
+        condition: service_healthy
+    environment:
+      ZBX_SERVER_HOST: zabbix-server
+      ZBX_HOSTNAME: zabbix-agent
+      TZ: ${TZ}
+    networks:
+      - backend
+    healthcheck:
+      test: ["CMD-SHELL", "zabbix_agentd -t agent.ping | grep -q 'agent.ping' || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    labels:
+      traefik.enable: "false"
+
+  # ============================================================================
+  # N8N STACK
+  # ============================================================================
+  n8n-db:
+    <<: *postgres-common
+    container_name: n8n-db
+    environment:
+      TZ: ${TZ}
+      POSTGRES_DB: ${N8N_DB_NAME}
+      POSTGRES_USER: ${N8N_DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_n8n_password
+    secrets:
+      - postgres_n8n_password
+    volumes:
+      - n8n_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${N8N_DB_USER} -d ${N8N_DB_NAME} -h localhost || exit 1"]
+
+  n8n:
+    <<: *web-service
+    image: n8nio/n8n:latest
+    container_name: n8n
+    depends_on:
+      n8n-db:
+        condition: service_healthy
+    environment:
+      # Database
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: n8n-db
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: ${N8N_DB_NAME}
+      DB_POSTGRESDB_USER: ${N8N_DB_USER}
+      DB_POSTGRESDB_PASSWORD_FILE: /run/secrets/postgres_n8n_password
+      # Application
+      N8N_HOST: ${N8N_HOST}
+      WEBHOOK_TUNNEL_URL: https://${N8N_HOST}
+      NODE_ENV: production
+      N8N_PROTOCOL: https
+      TZ: ${TZ}
+    secrets:
+      - postgres_n8n_password
+    volumes:
+      - n8n_data:/home/node/.n8n
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://localhost:5678/healthz || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    labels:
+      <<: *traefik-labels
+      traefik.http.routers.n8n.rule: Host(`${N8N_HOST}`)
+      traefik.http.routers.n8n.entrypoints: websecure
+      traefik.http.routers.n8n.tls: "true"
+      traefik.http.services.n8n.loadbalancer.server.port: "5678"
+
+  # ============================================================================
+  # ODOO STACK
+  # ============================================================================
+  odoo-db:
+    <<: *postgres-common
+    container_name: odoo-db
+    environment:
+      TZ: ${TZ}
+      POSTGRES_DB: ${ODOO_DB_NAME}
+      POSTGRES_USER: ${ODOO_DB_USER}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_odoo_password
+    secrets:
+      - postgres_odoo_password
+    volumes:
+      - odoo_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${ODOO_DB_USER} -d ${ODOO_DB_NAME} -h localhost || exit 1"]
+
+  odoo:
+    <<: *web-service
+    image: odoo:latest
+    container_name: odoo
+    depends_on:
+      odoo-db:
+        condition: service_healthy
+    environment:
+      # Application
+      HOST: 0.0.0.0
+      PORT: 8069
+      # Database
+      DB_HOST: odoo-db
+      DB_PORT: 5432
+      DB_USER: ${ODOO_DB_USER}
+      DB_NAME: ${ODOO_DB_NAME}
+      DB_PASSWORD_FILE: /run/secrets/postgres_odoo_password
+      TZ: ${TZ}
+    secrets:
+      - postgres_odoo_password
+    volumes:
+      - odoo_data:/var/lib/odoo
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS --max-time 5 http://localhost:8069/web/database/manager || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5
+    labels:
+      <<: *traefik-labels
+      traefik.http.routers.odoo.rule: Host(`${ODOO_HOST}`)
+      traefik.http.routers.odoo.entrypoints: websecure
+      traefik.http.routers.odoo.tls: "true"
+      traefik.http.services.odoo.loadbalancer.server.port: "8069"
+
+# ==============================================================================
+# INFRASTRUCTURE
+# ==============================================================================
+networks:
+  proxy:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_proxy
+    driver: bridge
+  backend:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_backend
+    driver: bridge
+    internal: true
+
+volumes:
+  # Traefik
+  traefik_acme:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_traefik_acme
+  # Zabbix
+  zabbix_pgdata:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_zabbix_pgdata
+  zabbix_server_data:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_zabbix_server_data
+  zabbix_web_data:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_zabbix_web_data
+  # n8n
+  n8n_pgdata:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_n8n_pgdata
+  n8n_data:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_n8n_data
+  # Odoo
+  odoo_pgdata:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_odoo_pgdata
+  odoo_data:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_odoo_data
+
+configs:
+  postgres_config:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_postgres_config
+    file: ./configs/postgres.conf
+
+secrets:
+  postgres_zbx_password:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_postgres_zbx_password
+    file: ./secrets/zbx_db_password.txt
+  postgres_n8n_password:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_postgres_n8n_password
+    file: ./secrets/n8n_db_password.txt
+  postgres_odoo_password:
+    name: ${COMPOSE_PROJECT_NAME:-stack}_postgres_odoo_password
+    file: ./secrets/odoo_db_password.txt
